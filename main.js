@@ -1,6 +1,10 @@
-const { app, BrowserWindow, Menu, ipcMain, screen } = require('electron');
+const { app, BrowserWindow, Menu, Notification, ipcMain, safeStorage, screen } = require('electron');
+const { spawn } = require('node:child_process');
+const { createInterface } = require('node:readline');
 const fs = require('fs');
 const path = require('path');
+const { queueNotices, selectNotice, noticePresentation, viewedThread, petStateFor } = require('./src/notification-state');
+const { readT3Notices } = require('./src/t3-status');
 
 const PET_CONFIG = {
   compactWidth: 160,
@@ -10,18 +14,26 @@ const PET_CONFIG = {
   floorOffset: 36,
   startRightOffset: 40,
   statusPollMs: 800,
-  statusRotateMs: 8000,
-  moveIdleDelayMs: 180,
-  maxStatusLength: 120
+  t3PollMs: 15000
 };
 
 let mainWindow;
 let statusTimer;
-let moveIdleTimer;
+let t3Timer;
+let foregroundProbe;
+let foregroundWindow;
+let foregroundSampleTime = 0;
+let automaticNotices = [];
+let t3Token;
+let lastT3Error;
+let displayedNotice;
+let activeToast;
+let noticeHistoryFile;
+let acknowledged = new Set();
+let notified = new Set();
+let dragging = false;
 let petState = 'idle';
-let lastStatusText = null;
 
-const statusPath = path.join(__dirname, 'status.txt');
 const statusQueuePath = path.join(__dirname, 'status-queue.json');
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
 
@@ -35,24 +47,6 @@ function getPetStartX() {
   return x + width - PET_CONFIG.compactWidth - PET_CONFIG.startRightOffset;
 }
 
-function ensureStatusFile() {
-  if (!fs.existsSync(statusPath)) {
-    fs.writeFileSync(statusPath, '', 'utf8');
-  }
-
-  if (!fs.existsSync(statusQueuePath)) {
-    fs.writeFileSync(statusQueuePath, '[]\n', 'utf8');
-  }
-}
-
-function readStatusText() {
-  try {
-    return fs.readFileSync(statusPath, 'utf8').trim().slice(0, PET_CONFIG.maxStatusLength);
-  } catch {
-    return '';
-  }
-}
-
 function readStatusQueue() {
   try {
     const value = JSON.parse(fs.readFileSync(statusQueuePath, 'utf8'));
@@ -62,69 +56,82 @@ function readStatusQueue() {
   }
 }
 
-function writeStatusQueue(queue) {
-  const json = JSON.stringify(queue, null, 2).replace(/[^\x00-\x7F]/g, (char) => {
-    return `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`;
+function saveNoticeHistory() {
+  const temporary = `${noticeHistoryFile}.tmp`;
+  const history = { acknowledged: [...acknowledged], notified: [...notified] };
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(history), 'utf8');
+    fs.renameSync(temporary, noticeHistoryFile);
+  } catch {
+    console.warn('Mio could not save notification history.');
+  }
+}
+
+function acknowledgeNotice(id) {
+  if (acknowledged.has(id)) return;
+  acknowledged.add(id);
+  saveNoticeHistory();
+}
+
+function startForegroundProbe() {
+  if (process.platform !== 'win32' || foregroundProbe) return;
+  const executable = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  foregroundProbe = spawn(executable, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', path.join(__dirname, 'scripts', 'foreground.ps1')], { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const lines = createInterface({ input: foregroundProbe.stdout });
+  lines.on('line', (line) => {
+    try {
+      foregroundWindow = JSON.parse(line);
+      foregroundSampleTime = Date.now();
+    } catch {
+      foregroundWindow = null;
+    }
   });
-  fs.writeFileSync(statusQueuePath, `${json}\n`, 'utf8');
+  foregroundProbe.once('error', () => { foregroundWindow = null; });
+  foregroundProbe.once('close', () => {
+    foregroundWindow = null;
+    foregroundProbe = null;
+  });
 }
 
-function writeStatusText(message) {
-  const fileContent = message ? `\uFEFF${message}` : '';
-  fs.writeFileSync(statusPath, fileContent, 'utf8');
-}
-
-function shouldRotateStatus(item) {
-  return ['approval', 'error', 'waiting'].includes(item.kind);
-}
-
-function readQueuedStatusText() {
-  const now = Date.now();
-  let queue = readStatusQueue();
-  let changed = false;
-
-  while (queue.length > 0) {
-    const current = queue[0];
-    const text = String(current.text || '').trim().slice(0, PET_CONFIG.maxStatusLength);
-
-    if (!text) {
-      queue.shift();
-      changed = true;
-      continue;
+function startT3Polling() {
+  const tokenFile = path.join(app.getPath('userData'), 't3-read-token.bin');
+  const setupToken = process.env.MIO_T3_READ_TOKEN?.trim();
+  delete process.env.MIO_T3_READ_TOKEN;
+  if (setupToken) {
+    t3Token = setupToken;
+    try {
+      if (process.platform === 'win32' && safeStorage.isEncryptionAvailable()) {
+        fs.writeFileSync(tokenFile, safeStorage.encryptString(t3Token));
+      }
+    } catch {
+      console.warn('Mio could not save the T3 read session.');
     }
-
-    if (!current.startedAt) {
-      current.startedAt = now;
-      changed = true;
+  } else {
+    try {
+      if (process.platform === 'win32' && safeStorage.isEncryptionAvailable() && fs.existsSync(tokenFile)) {
+        t3Token = safeStorage.decryptString(fs.readFileSync(tokenFile));
+      }
+    } catch {
+      console.warn('Mio could not load the T3 read session.');
     }
-
-    if (current.durationMs && now - current.startedAt >= current.durationMs) {
-      queue.shift();
-      changed = true;
-      continue;
-    }
-
-    if (queue.length > 1 && shouldRotateStatus(current) && now - current.startedAt >= PET_CONFIG.statusRotateMs) {
-      current.startedAt = 0;
-      queue.push(queue.shift());
-      changed = true;
-      continue;
-    }
-
-    if (changed) {
-      writeStatusQueue(queue);
-      writeStatusText(text);
-    }
-
-    return text;
   }
+  if (!t3Token) return;
 
-  if (changed) {
-    writeStatusQueue(queue);
-    writeStatusText('');
+  async function poll() {
+    try {
+      automaticNotices = await readT3Notices(t3Token);
+      lastT3Error = undefined;
+    } catch (error) {
+      automaticNotices = [];
+      const message = error.message.startsWith('T3 shell request failed') ? error.message : 'T3 status unavailable';
+      if (message !== lastT3Error) console.warn(message);
+      lastT3Error = message;
+    } finally {
+      if (mainWindow && !mainWindow.isDestroyed()) t3Timer = setTimeout(poll, PET_CONFIG.t3PollMs);
+    }
   }
-
-  return readStatusText();
+  void poll();
 }
 
 function resizeForStatus(hasStatus) {
@@ -150,24 +157,56 @@ function resizeForStatus(hasStatus) {
   });
 }
 
-function publishStatusText(force = false) {
+function publishStatus() {
   if (!mainWindow || mainWindow.isDestroyed()) {
     return;
   }
 
-  const statusText = readQueuedStatusText();
-  if (!force && statusText === lastStatusText) {
-    return;
+  const window = Date.now() - foregroundSampleTime < 2000 ? foregroundWindow : null;
+  const notices = [...automaticNotices, ...queueNotices(readStatusQueue())];
+  for (const notice of automaticNotices) {
+    if (viewedThread(notice, window)) acknowledgeNotice(notice.id);
   }
+  const notice = selectNotice(notices, acknowledged);
+  const { show, toast } = noticePresentation(notice, window, notified);
+  const nextDisplayed = show ? notice : null;
+  sendPetState(petStateFor(notice, dragging));
 
-  lastStatusText = statusText;
-  resizeForStatus(statusText.length > 0);
-  mainWindow.webContents.send('status-text', statusText);
+  if (displayedNotice?.id !== nextDisplayed?.id || displayedNotice?.text !== nextDisplayed?.text) {
+    if (Boolean(displayedNotice) !== Boolean(nextDisplayed)) resizeForStatus(show);
+    displayedNotice = nextDisplayed;
+    mainWindow.webContents.send('status-text', displayedNotice ? { id: displayedNotice.id, text: displayedNotice.text } : null);
+  }
+  if (activeToast && activeToast.id !== nextDisplayed?.id) {
+    activeToast.notification.close();
+    activeToast = null;
+  }
+  if (toast && Notification.isSupported()) {
+    const notification = new Notification({ title: 'Mio', body: notice.text, silent: true });
+    notification.on('click', () => {
+      acknowledgeNotice(notice.id);
+      publishStatus();
+    });
+    notification.show();
+    activeToast = { id: notice.id, notification };
+    notified.add(notice.id);
+    saveNoticeHistory();
+  }
 }
 
 function startStatusPolling() {
-  publishStatusText(true);
-  statusTimer = setInterval(publishStatusText, PET_CONFIG.statusPollMs);
+  noticeHistoryFile = path.join(app.getPath('userData'), 'notice-history.json');
+  try {
+    const history = JSON.parse(fs.readFileSync(noticeHistoryFile, 'utf8'));
+    if (Array.isArray(history.acknowledged)) acknowledged = new Set(history.acknowledged);
+    if (Array.isArray(history.notified)) notified = new Set(history.notified);
+  } catch {
+    // First launch or unreadable history.
+  }
+  startT3Polling();
+  startForegroundProbe();
+  publishStatus();
+  statusTimer = setInterval(publishStatus, PET_CONFIG.statusPollMs);
 }
 
 function sendPetState(nextState) {
@@ -180,20 +219,16 @@ function sendPetState(nextState) {
 }
 
 function markPetMoving() {
+  dragging = true;
   sendPetState('grab');
+}
 
-  if (moveIdleTimer) {
-    clearTimeout(moveIdleTimer);
-  }
-
-  moveIdleTimer = setTimeout(() => {
-    sendPetState('idle');
-  }, PET_CONFIG.moveIdleDelayMs);
+function finishPetMove() {
+  dragging = false;
+  publishStatus();
 }
 
 function createWindow() {
-  ensureStatusFile();
-
   mainWindow = new BrowserWindow({
     width: PET_CONFIG.compactWidth,
     height: PET_CONFIG.compactHeight,
@@ -201,6 +236,7 @@ function createWindow() {
     y: Math.round(getPetY()),
     frame: false,
     transparent: true,
+    show: false,
     resizable: false,
     movable: true,
     fullscreenable: false,
@@ -230,9 +266,9 @@ function createWindow() {
     contextMenu.popup({ window: mainWindow });
   });
 
-  mainWindow.on('move', () => {
-    markPetMoving();
-  });
+  mainWindow.on('will-move', markPetMoving);
+  mainWindow.on('moved', finishPetMove);
+  mainWindow.once('ready-to-show', () => mainWindow.showInactive());
 
   mainWindow.webContents.once('did-finish-load', () => {
     mainWindow.webContents.send('pet-state', petState);
@@ -242,6 +278,12 @@ function createWindow() {
 
 ipcMain.on('quit-app', () => {
   app.quit();
+});
+
+ipcMain.on('acknowledge-notice', (event, id) => {
+  if (event.sender !== mainWindow?.webContents || !displayedNotice || id !== displayedNotice.id) return;
+  acknowledgeNotice(id);
+  publishStatus();
 });
 
 if (!hasSingleInstanceLock) {
@@ -257,7 +299,7 @@ if (!hasSingleInstanceLock) {
       mainWindow.restore();
     }
 
-    mainWindow.show();
+    mainWindow.showInactive();
   });
 }
 
@@ -266,6 +308,7 @@ app.whenReady().then(() => {
     return;
   }
 
+  if (process.platform === 'win32') app.setAppUserModelId(process.execPath);
   createWindow();
 
   app.on('activate', () => {
@@ -280,11 +323,9 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  clearTimeout(t3Timer);
+  foregroundProbe?.kill();
   if (statusTimer) {
     clearInterval(statusTimer);
-  }
-
-  if (moveIdleTimer) {
-    clearTimeout(moveIdleTimer);
   }
 });

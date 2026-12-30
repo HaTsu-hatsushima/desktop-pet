@@ -31,6 +31,8 @@ body {
 }
 
 #bubble {
+  -webkit-app-region: no-drag;
+  cursor: pointer;
   position: relative;
   max-width: 100%;
   margin-bottom: 8px;

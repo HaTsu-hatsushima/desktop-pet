@@ -1,0 +1,4 @@
+interface:
+  display_name: "Desktop Pet Maker"
+  short_description: "Maintain Mio animations and T3 Code notifications"
+  default_prompt: "Use $desktop-pet-maker to update Mio in the canonical project and verify the result with the isolated animation demo."

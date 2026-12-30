@@ -17,8 +17,13 @@ const PetState = Object.freeze({
   GRAB: 'grab',
   BLINK: 'blink',
   EAR: 'ear',
-  TAIL: 'tail'
+  TAIL: 'tail',
+  NEEDS_INPUT: 'needs-input',
+  READY: 'ready',
+  BLOCKED: 'blocked'
 });
+
+const animationDemo = window.location?.search === '?animationDemo=1';
 
 const PetFrames = Object.freeze({
   [PetState.IDLE]: [
@@ -48,6 +53,20 @@ const PetFrames = Object.freeze({
     '../assets/pet-idle-1.png',
     '../assets/pet-tail-2.png',
     '../assets/pet-idle-1.png'
+  ],
+  [PetState.NEEDS_INPUT]: [
+    '../assets/pet-idle-1.png',
+    '../assets/pet-ear-1.png',
+    '../assets/pet-idle-1.png',
+    '../assets/pet-ear-1.png',
+    '../assets/pet-idle-1.png',
+    '../assets/pet-idle-1.png'
+  ],
+  [PetState.READY]: [
+    '../assets/pet-idle-1.png', '../assets/pet-tail-1.png', '../assets/pet-idle-2.png', '../assets/pet-tail-2.png'
+  ],
+  [PetState.BLOCKED]: [
+    '../assets/pet-ear-fold.png', '../assets/pet-ear-fold.png', '../assets/pet-blink-1.png'
   ]
 });
 
@@ -57,14 +76,18 @@ const mouth = document.getElementById('mouth');
 const bubble = document.getElementById('bubble');
 
 let state = PetState.IDLE;
+let mainState = PetState.IDLE;
+let pointerHeld = false;
 let frameIndex = 0;
 let lastFrameTime = performance.now();
 let currentFrameSource = '';
 let nextIdleMotionTime = performance.now();
 let hasSpeech = false;
+let displayedNoticeId;
 
-function setBubbleText(text) {
-  const message = text.trim();
+function setBubbleText(notice) {
+  const message = notice?.text.trim() ?? '';
+  displayedNoticeId = notice?.id;
   bubble.textContent = message;
   bubble.hidden = message.length === 0;
   hasSpeech = message.length > 0;
@@ -77,7 +100,8 @@ function setBubbleText(text) {
 window.desktopPet?.onStatusText(setBubbleText);
 window.desktopPet?.onPetState((nextState) => {
   if (Object.values(PetState).includes(nextState)) {
-    setState(nextState);
+    mainState = nextState;
+    setState(pointerHeld ? PetState.GRAB : mainState);
   }
 });
 
@@ -104,11 +128,11 @@ function getFrameDuration() {
     return PET_CONFIG.blinkFrameMs;
   }
 
-  if (state === PetState.EAR) {
+  if (state === PetState.EAR || state === PetState.NEEDS_INPUT) {
     return PET_CONFIG.earFrameMs;
   }
 
-  if (state === PetState.TAIL) {
+  if (state === PetState.TAIL || state === PetState.READY) {
     return PET_CONFIG.tailFrameMs;
   }
 
@@ -121,7 +145,7 @@ function updateFrame(currentTime) {
     frameIndex += 1;
     lastFrameTime = currentTime;
 
-    if ((state === PetState.BLINK || state === PetState.EAR || state === PetState.TAIL) && frameIndex >= frames.length) {
+    if (!animationDemo && (state === PetState.BLINK || state === PetState.EAR || state === PetState.TAIL) && frameIndex >= frames.length) {
       setState(PetState.IDLE);
       return;
     }
@@ -159,17 +183,18 @@ function triggerRandomIdleMotion() {
 
 function updatePetStyle(currentTime) {
   const bob = Math.sin(currentTime * PET_CONFIG.bobSpeed) * PET_CONFIG.bobPixels;
-  const canLipSync = hasSpeech && state !== PetState.GRAB;
+  const offset = state === PetState.READY ? -Math.abs(bob * 2) : (state === PetState.GRAB ? 0 : bob);
+  const canLipSync = hasSpeech && state === PetState.NEEDS_INPUT;
   const mouthOpen = canLipSync && Math.floor(currentTime / PET_CONFIG.mouthFrameMs) % 2 === 0;
 
-  if (state === PetState.IDLE && currentTime >= nextIdleMotionTime) {
+  if (!animationDemo && state === PetState.IDLE && currentTime >= nextIdleMotionTime) {
     triggerRandomIdleMotion();
   }
 
   updateFrame(currentTime);
   petWrap.style.width = `${PET_CONFIG.size}px`;
   petWrap.style.height = `${PET_CONFIG.size}px`;
-  petWrap.style.transform = `translateY(${bob}px)`;
+  petWrap.style.transform = `translateY(${offset}px)`;
   mouth.style.opacity = mouthOpen ? '1' : '0';
   pet.dataset.state = state;
 }
@@ -186,19 +211,46 @@ window.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('mousedown', (event) => {
-  if (event.button === 0) {
+  if (!animationDemo && event.button === 0 && event.target !== bubble) {
+    pointerHeld = true;
     setState(PetState.GRAB);
   }
 });
 
-window.addEventListener('mouseup', () => {
-  setState(PetState.IDLE);
+function releasePointer() {
+  if (!pointerHeld) return;
+  pointerHeld = false;
+  setState(mainState);
+}
+
+window.addEventListener('mouseup', releasePointer);
+window.addEventListener('mouseleave', releasePointer);
+window.addEventListener('blur', releasePointer);
+bubble.addEventListener('click', () => {
+  if (!animationDemo) window.desktopPet?.acknowledgeNotice(displayedNoticeId);
 });
 
-window.addEventListener('mouseleave', () => {
-  setState(PetState.IDLE);
-});
-
-setBubbleText('');
+setBubbleText(null);
 scheduleNextIdleMotion(performance.now());
 requestAnimationFrame(tick);
+
+if (animationDemo) {
+  const steps = [
+    [PetState.IDLE, 'Idle'], [PetState.BLINK, 'Blink'], [PetState.EAR, 'Ear'], [PetState.TAIL, 'Tail'],
+    [PetState.NEEDS_INPUT, 'Needs input'], [PetState.READY, 'Ready'], [PetState.BLOCKED, 'Blocked'], [PetState.GRAB, 'Grab']
+  ];
+  let step = 0;
+
+  function showNextDemoStep() {
+    if (step === steps.length) {
+      window.desktopPet.quit();
+      return;
+    }
+    const [nextState, label] = steps[step++];
+    setState(nextState);
+    setBubbleText({ text: `Mio Demo ${step}/${steps.length} | ${label}` });
+    setTimeout(showNextDemoStep, 4000);
+  }
+
+  showNextDemoStep();
+}

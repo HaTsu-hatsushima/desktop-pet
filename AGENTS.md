@@ -13,16 +13,19 @@
 
 ## App Behavior
 
+- With [automatic T3 notifications](docs/automatic-notifications.md) configured, Mio reads the thread state itself. Use the status commands below as a fallback for threads without automatic monitoring.
 - `main.js` owns the transparent always-on-top Electron window.
 - After changes to `main.js`, `preload.js`, `src/renderer.js`, or notification queue behavior, restart Desktop Pet so the running pet loads the new logic.
 - The window is draggable and stays out of the taskbar.
-- `status.txt` is polled by the app and shown as a speech bubble.
-- `status-queue.json` stores queued Mio notifications; the app displays them in order and keeps `status.txt` in sync for compatibility.
-- An empty `status.txt` hides the speech bubble.
+- Notify only for Needs input, Blocked, and Ready, in that order. Keep routine work and testing quiet. The bubble and Windows toast are suppressed while T3 Code, Codex, or ChatGPT desktop is foregrounded. A minimized target or another foreground app allows delivery.
+
+## Manual Queue Fallback
+
+- Use these commands for standalone Codex or sessions without automatic T3 monitoring. `status-queue.json` is the manual queue and `status.txt` is its legacy compatibility mirror.
 - Avoid adding a speaker prefix such as `Mio:` in bubble text; the pet is the speaker.
-- Apply Mio status comment rules automatically in future chats and projects without waiting for the user to ask for a comment.
+- Approval and error bubbles should only tell the user where to look, such as `Newsアプリを確認してね`; do not try to describe detailed approval or error state in the bubble.
 - Do not show Mio comments just because a new chat or new project started.
-- Use the project-specific `status:approval*` command immediately before commands that require user approval. Approval messages are written immediately so Mio can show them while the Codex approval UI is waiting.
+- Use the project-specific `status:approval*` command immediately before commands that require user approval. The command enqueues Needs input immediately. Delivery depends on focus and notice priority.
 - Mandatory approval order:
   1. Decide the project label or project-specific status command.
   2. Run the matching Mio command in this Desktop Pet project folder.
@@ -35,16 +38,15 @@
   - News app work: `npm.cmd run status:approval:news`
   - 体調管理帳 一部自動化 work: `npm.cmd run status:approval:taicho`
   - Other projects: `npm.cmd run status:approval -- --label="<project-or-chat-name>"`
-- Once an approval bubble is shown, leave it visible while the Codex approval UI is waiting. Do not clear or replace it until the approval-gated command has returned.
-- After the approval-gated command returns, immediately replace the approval bubble with `status:error*`, `status:done*` for long/substantial completed work, or clear it with `npm.cmd run status:clear` when no follow-up notice is needed.
+- Keep the approval entry pending while the Codex approval UI is waiting. After the command returns, enqueue `status:error*` for a blocker or `status:done*` for a substantial result using the same scope. Acknowledge the entry if no follow-up notice is needed.
 - For News app work, prefer `status:approval:news`, `status:error:news`, and `status:done:news`.
 - For household-accounting automation work, prefer `status:approval:kakeibo`, `status:error:kakeibo`, and `status:done:kakeibo`.
 - For new chats or projects without a dedicated status script, pass a label such as `npm.cmd run status:approval -- --label="<chat-name>"` so Mio shows the source chat.
-- Use `npm.cmd run status:error` when a task fails and the user should notice the problem; error messages intentionally stay visible until the next status update or clear command.
-- Use `npm.cmd run status:done` only when long work, substantial implementation, or multi-step debugging is completed and the user should be notified; completion messages are queued and clear after a short delay.
+- Use `npm.cmd run status:error` when a task fails and the user should notice the problem; the notice stays pending until acknowledged or replaced.
+- Use `npm.cmd run status:done` only when long work, substantial implementation, or multi-step debugging is completed and the user should be notified; the notice stays unread until acknowledged.
 - Prefer the Desktop Pet-specific scripts (`status:*:pet`) when the work is about Mio or this Electron app so the project name stays visible in the bubble.
 - Use the same `--label` value consistently for approval, error, and done notices in a new chat.
-- Use `npm.cmd run status:clear` when a temporary speech bubble should disappear.
+- `npm.cmd run status:clear` empties the entire manual queue. Check for unrelated pending notices before using it.
 
 ## Sprite Assets
 
@@ -55,7 +57,6 @@
   - `pet-ear-fold.png`, `pet-ear-1.png`
   - `pet-tail-1.png`, `pet-tail-2.png`
   - `pet-grab-1.png`
-  - `pet-walk-1.png`, `pet-walk-2.png`
 - Prefer true transparent PNG sources when replacing sprites.
 - When cutting frames from a sheet, keep frame canvases aligned to avoid visual jumps.
 
@@ -74,5 +75,5 @@
   - `node --check preload.js`
   - `node --check scripts\status.js`
   - `node --check src\renderer.js`
-- Verify status script behavior with `npm.cmd run status:clear` before relying on Mio bubbles.
+- Run `node --test test/notifications.test.js` for notification behavior and the eight-state animation sequence. The isolated demo entry point is `scripts/animation-demo.js`.
 - For GUI smoke tests, launch briefly with `npm.cmd start` and stop Electron afterward.
